@@ -5,6 +5,8 @@ use std::convert::TryFrom;
 
 use crate::PairTable;
 use crate::MultiPairTable;
+use crate::MultiStruct;
+use crate::StrandPairTable;
 use crate::StructureError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,6 +42,9 @@ impl From<DotBracket> for char {
     }
 }
 
+/// DotBracketVec is a compact representation of secondary structure. Note that
+/// the field is public, to allow unsafe modifications. Thus, DotBracketVecs can
+/// be malformed and should be converted using the TryFrom trait.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DotBracketVec(pub Vec<DotBracket>);
 
@@ -92,13 +97,38 @@ impl From<&PairTable> for DotBracketVec {
     }
 }
 
-
 impl From<&MultiPairTable> for DotBracketVec {
+    fn from(mpt: &MultiPairTable) -> Self {
+        let mut db = Vec::with_capacity(mpt.len());
 
-    fn from(pt: &MultiPairTable) -> Self {
+        for (i, entry) in mpt.iter().enumerate() {
+            match entry {
+                MultiStruct::Unpaired => {
+                    db.push(DotBracket::Unpaired);
+                }
+                MultiStruct::StrandBreak => {
+                    db.push(DotBracket::Break);
+                }
+                MultiStruct::Paired(j) => {
+                    let j = *j as usize;
+                    if i < j {
+                        db.push(DotBracket::Open);
+                    } else {
+                        db.push(DotBracket::Close);
+                    }
+                }
+            }
+        }
+        DotBracketVec(db)
+    }
+}
+
+impl From<&StrandPairTable> for DotBracketVec {
+
+    fn from(pt: &StrandPairTable) -> Self {
         let mut result: Vec<DotBracket> = Vec::with_capacity(pt.len() + pt.num_strands());
 
-        for (si, strand) in pt.0.iter().enumerate() {
+        for (si, strand) in pt.iter().enumerate() {
             for (di, &pair) in strand.iter().enumerate() {
                 match pair {
                     None => result.push(DotBracket::Unpaired),
@@ -177,14 +207,14 @@ mod tests {
 
     #[test]
     fn test_dot_bracket_vec_from_multi_pair_table_hack() {
-        let pt = MultiPairTable::try_from("((..))+").unwrap();
+        let pt = StrandPairTable::try_from("((..))+").unwrap();
         let dbv = DotBracketVec::from(&pt);
         assert_eq!(format!("{}", dbv), "((..))+");
     }
 
     #[test]
     fn test_dot_bracket_vec_from_multi_pair_table() {
-        let pt = MultiPairTable::try_from("((..)+)").unwrap();
+        let pt = StrandPairTable::try_from("((..)+)").unwrap();
         let dbv = DotBracketVec::from(&pt);
         assert_eq!(format!("{}", dbv), "((..)+)+");
     }

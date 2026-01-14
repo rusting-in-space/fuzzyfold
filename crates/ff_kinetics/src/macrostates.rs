@@ -3,7 +3,7 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::io;
 use std::path::PathBuf;
-use ahash::AHashMap;
+use rustc_hash::FxHashMap;
 use rand::Rng;
 
 use ff_structure::DotBracketVec;
@@ -61,7 +61,7 @@ use crate::{K0, KB};
 #[derive(Debug)]
 pub struct Macrostate {
     name: String,
-    ensemble: AHashMap<DotBracketVec, (i32, f64)>,
+    ensemble: FxHashMap<DotBracketVec, (i32, f64)>,
     ensemble_energy: Option<f64>,
 }
 
@@ -71,7 +71,7 @@ impl Macrostate {
     pub fn new_catch_all(name: &str) -> Self {
         Macrostate { 
             name: name.to_owned(),
-            ensemble: AHashMap::new(),
+            ensemble: FxHashMap::default(),
             ensemble_energy: None,
         }
     }
@@ -82,7 +82,7 @@ impl Macrostate {
         structures: &[DotBracketVec], 
         energy_model: &'a E, 
     ) -> Self {
-        let mut ensemble = AHashMap::with_capacity(structures.len());
+        let mut ensemble = FxHashMap::default();
         let rt = KB * (K0 + energy_model.temperature());
 
         let mut q_sum = 0.0;
@@ -109,7 +109,7 @@ impl Macrostate {
         &self.name
     }
 
-    pub fn ensemble(&self) -> &AHashMap<DotBracketVec, (i32, f64)> {
+    pub fn ensemble(&self) -> &FxHashMap<DotBracketVec, (i32, f64)> {
         &self.ensemble
     }
 
@@ -201,11 +201,22 @@ impl<'a, E: EnergyModel> MacrostateRegistry<'a, E> {
             .trim()
             .to_string();
 
-        let name = header_line
-            .strip_prefix('>')
-            .ok_or_else(|| io_err("First line must start with '>'", source))?
-            .trim()
-            .to_string();
+        let name = {
+            let token = header_line
+                .strip_prefix('>')
+                .ok_or_else(|| io_err("First line must start with '>'", source))?
+                .split_whitespace()
+                .next()
+                .ok_or_else(|| io_err("Header line is empty", source))?;
+            if token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                token.to_string()
+            } else {
+                return Err(io_err(
+                        "Header name must be alphanumeric",
+                        source,
+                ));
+            }
+        };
 
         let seq_line = lines
             .next()
@@ -219,13 +230,25 @@ impl<'a, E: EnergyModel> MacrostateRegistry<'a, E> {
         }
 
         let mut structures = Vec::new();
+        let mut warned_trailing = false;
         for (lineno, line) in lines.enumerate() {
             let line = line?;
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            match DotBracketVec::try_from(line) {
+            // Take only the first whitespace-separated token
+            let (structure_str, had_trailing) = match line.split_once(char::is_whitespace) {
+                Some((s, _rest)) => (s, true),
+                None => (line, false),
+            };
+
+            if had_trailing && !warned_trailing {
+                eprintln!("Warning: trailing data after dot-bracket structures is ignored in {}.", source);
+                warned_trailing = true;
+            }
+
+            match DotBracketVec::try_from(structure_str) {
                 Ok(dbv) => structures.push(dbv),
                 Err(e) => {
                     return Err(io_err(
@@ -267,7 +290,7 @@ impl<'a, E: EnergyModel> MacrostateRegistry<'a, E> {
             1 => matches[0],
             _ => {
                 // For now: raise a panic, since overlapping macrostates are ambiguous
-                panic!("Structure {:?} belongs to multiple macrostates — not implemented", structure);
+                panic!("Structure {:?} belongs to multiple macrostates - not implemented", structure);
             }
         }
     }

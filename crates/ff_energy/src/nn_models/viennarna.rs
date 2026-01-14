@@ -6,7 +6,7 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::path::Path;
 
-use crate::parameters::TURNER_2004;
+use crate::parameters::RNA_TURNER_2004;
 use crate::NearestNeighborLoop;
 use crate::LoopDecomposition;
 use crate::Base;
@@ -27,12 +27,14 @@ use crate::K0;
 pub struct ViennaRNA {
     min_hp_size: usize,
     temperature: f64,
+    association: i32,
     energy_tables: EnergyTables,
+    //extended_parameters
 }
 
 impl Default for ViennaRNA {
     fn default() -> Self {
-        ViennaRNA::from_parameter_str(TURNER_2004)
+        ViennaRNA::from_parameter_str(RNA_TURNER_2004)
             .expect("Built-in Turner 2004 parameter file must be valid")
     }
 }
@@ -55,6 +57,7 @@ impl ViennaRNA {
         Ok(ViennaRNA {
             min_hp_size: 3,
             temperature: 37.0,
+            association: 410,
             energy_tables,
         })
     }
@@ -141,16 +144,11 @@ impl ViennaRNA {
                 [revseq[1] as usize][fwdseq[1] as usize]
                 [fwdseq[2] as usize].expect("from file"),
             (4, 4) => 
-                // TODO: what to do if N comes up?
-                if is_ru_end(outer) || is_ru_end(inner) {
-                    900 // ouch
-                } else {
-                    self.energy_tables.int22
-                    [outer as usize][inner as usize]
-                    [fwdseq[1] as usize][fwdseq[2] as usize]
-                    [revseq[1] as usize][revseq[2] as usize]
-                    .expect("from file")
-                },
+                self.energy_tables.int22
+                [outer as usize][inner as usize]
+                [fwdseq[1] as usize][fwdseq[2] as usize]
+                [revseq[1] as usize][revseq[2] as usize]
+                .expect("from file"),
             (l, 2) | (2, l) => { // General Bulge case
                 let n = l - 2;
                 let pg1 = if !is_ru_end(outer) { 0 } else {
@@ -230,6 +228,7 @@ impl ViennaRNA {
         // For warning purposes only.
         let _ = PairTypeRNA::new((segments[0][0], *segments.last().unwrap().last().unwrap()));
 
+        // Number of stems in the multiloop.
         let n = segments.len(); 
 
         let mut en = 0;
@@ -251,16 +250,18 @@ impl ViennaRNA {
                     [pair as usize][b5 as usize][b3 as usize].unwrap(),
                 (Some(&b5), None) => 
                     self.energy_tables.dangle5
-                     [pair as usize][b5 as usize].unwrap(),
+                     [pair as usize][b5 as usize].unwrap().min(0),
                 (None, Some(&b3)) => 
                     self.energy_tables.dangle3
-                    [pair as usize][b3 as usize].unwrap(),
+                    [pair as usize][b3 as usize].unwrap().min(0),
                 _ => 0,
             };
             en += den;
         }
  
-        en + self.energy_tables.ml_params.base_en37 
+        // Number of unpaired bases in the multiloop.
+        let m: usize = segments.iter().map(|s| s.len() - 2).sum();
+        en + self.energy_tables.ml_params.base_en37 * m as i32
            + self.energy_tables.ml_params.closing_en37
            + self.energy_tables.ml_params.intern_en37 * n as i32
     }
@@ -292,10 +293,10 @@ impl ViennaRNA {
                     [pair as usize][b5 as usize][b3 as usize].unwrap(),
                 (Some(&b5), None) => 
                     self.energy_tables.dangle5
-                    [pair as usize][b5 as usize].unwrap(),
+                    [pair as usize][b5 as usize].unwrap().min(0),
                 (None, Some(&b3)) => 
                      self.energy_tables.dangle3
-                    [pair as usize][b3 as usize].unwrap(),
+                    [pair as usize][b3 as usize].unwrap().min(0),
                 _ => 0,
             };
             en += den;
@@ -345,7 +346,7 @@ impl EnergyModel for ViennaRNA {
                 self.interior(left, right)
             }
             NearestNeighborLoop::Multibranch { closing: (i, j), branches } => {
-                let mut slices: Vec<&[Base]> = Vec::new();
+                let mut slices: Vec<&[Base]> = Vec::with_capacity(branches.len() + 1);
                 let mut start = *i as usize;
                 for &(k, l) in branches {
                     slices.push(&sequence[start..=k as usize]);
@@ -354,16 +355,39 @@ impl EnergyModel for ViennaRNA {
                 slices.push(&sequence[start..=*j as usize]);
                 self.multibranch(&slices)
             }
-            NearestNeighborLoop::Exterior { branches } => {
-                let mut slices: Vec<&[Base]> = Vec::new();
-                let mut start = 0;
+            NearestNeighborLoop::Exterior { ends: (p5, p3), branches  } => {
+                let mut slices: Vec<&[Base]> = Vec::with_capacity(branches.len() + 1);
+                let mut p5 = *p5 as usize;
                 for &(k, l) in branches {
-                    slices.push(&sequence[start..=k as usize]);
-                    start = l as usize;
+                    slices.push(&sequence[p5..=k as usize]);
+                    p5 = l as usize;
                 }
-                slices.push(&sequence[start..]);
+                slices.push(&sequence[p5..=(*p3 as usize)]);
                 self.exterior(&slices)
             }
+            NearestNeighborLoop::JointExterior { ends: (p5, p3), branches  } => {
+                let mut slices: Vec<&[Base]> = Vec::with_capacity(branches.len() + 1);
+                let mut branches = branches.clone();
+
+                debug_assert!(!branches.is_empty());
+                branches.rotate_left(1);
+                let last = branches.len() - 1;
+                let (i, j) = branches[last];
+                branches[last] = (j, i);
+                while let Some(&(i, _)) = branches.first() {
+                    if i > *p3 { break; }
+                    branches.rotate_left(1);
+                }
+
+                let mut p5 = *p5 as usize;
+                for (k, l) in branches {
+                    slices.push(&sequence[p5..=k as usize]);
+                    p5 = l as usize;
+                }
+                slices.push(&sequence[p5..=(*p3 as usize)]);
+                self.exterior(&slices) + self.association
+            }
+            NearestNeighborLoop::Disconnected { .. } => unreachable!("Must not evaluate disconnected loops.")
         }
     }
 }
@@ -372,6 +396,7 @@ impl EnergyModel for ViennaRNA {
 mod tests {
     use super::*;
     use ff_structure::PairTable;
+    use ff_structure::MultiPairTable;
     use crate::NucleotideVec;
 
     #[test]
@@ -644,10 +669,55 @@ mod tests {
         let dbr = "...........(.(((((........)))))..)......";
         let e37 = -210;
         assert_eq!(model.energy_of_structure(&NucleotideVec::from_lossy(seq), &PairTable::try_from(dbr).expect("valid")), e37);
-
-
-
     }
+ 
+    #[test]
+    fn test_multi_evaluations() {
+        let model = ViennaRNA::default();
+
+        let seq = "GAAAAC";
+        let dbr = "(....)";
+        let e37 = 450;
+        assert_eq!(model.energy_of_structure(
+                &NucleotideVec::from_lossy(seq), 
+                &MultiPairTable::try_from(dbr).expect("valid")), e37);
+
+        let fseq = "GA+AAAC";
+        let fdbr = "(.+...)";
+ 
+        let rseq = "AAAC+GA";
+        let rdbr = "...(+).";
+        assert_eq!(
+            model.energy_of_structure(
+                &NucleotideVec::from_lossy(fseq), 
+                &MultiPairTable::try_from(fdbr).expect("valid")), 
+            model.energy_of_structure(
+                &NucleotideVec::from_lossy(rseq), 
+                &MultiPairTable::try_from(rdbr).expect("valid"))
+        );
+
+        let seq = "GAA+AAC";
+        let dbr = "(..+..)";
+        let e37 = 300;
+        assert_eq!(model.energy_of_structure(
+                &NucleotideVec::from_lossy(seq), 
+                &MultiPairTable::try_from(dbr).expect("valid")), e37);
+
+        let seq = "GC+UUUUAGU+AU+AC";
+        let dbr = "((+(...)).+..+.)";
+        let e37 = 1140;
+        assert_eq!(model.energy_of_structure(
+                &NucleotideVec::from_lossy(seq), 
+                &MultiPairTable::try_from(dbr).expect("valid")), e37);
+
+        let seq = "GC&UUUUAGU&AGAAACU&AGAAACU&AC";
+        let dbr = "((&(...)).&.(...).&.(...).&.)";
+        let e37 = 2020;
+        assert_eq!(model.energy_of_structure(
+                &NucleotideVec::from_lossy(seq), 
+                &MultiPairTable::try_from(dbr).expect("valid")), e37);
+ 
+    }
+
 }
 
- 

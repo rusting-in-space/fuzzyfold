@@ -1,7 +1,7 @@
 
 use std::fmt;
 use std::io::BufRead;
-use ahash::AHashMap;
+use rustc_hash::FxHashMap;
 
 use crate::nn_parsing::ParamFileSection;
 use crate::nn_parsing::SectionParser;
@@ -178,8 +178,8 @@ pub struct EnergyTables {
     pub int11_enthalpies: Box<[[[[Option<i32>; B]; B]; P]; P]>,
     pub int21:            Box<[[[[[Option<i32>; B]; B]; B]; P]; P]>,
     pub int21_enthalpies: Box<[[[[[Option<i32>; B]; B]; B]; P]; P]>,
-    pub int22:            Box<[[[[[[Option<i32>; B - 1]; B - 1]; B - 1]; B - 1]; P - 1]; P - 1]>,
-    pub int22_enthalpies: Box<[[[[[[Option<i32>; B - 1]; B - 1]; B - 1]; B - 1]; P - 1]; P - 1]>,
+    pub int22:            Box<[[[[[[Option<i32>; B]; B]; B]; B]; P]; P]>,
+    pub int22_enthalpies: Box<[[[[[[Option<i32>; B]; B]; B]; B]; P]; P]>,
 
     pub hairpin:            [Option<i32>; 31],
     pub hairpin_enthalpies: [Option<i32>; 31],
@@ -192,7 +192,7 @@ pub struct EnergyTables {
     pub ninio: NINIO,
     pub misc: Misc,
 
-    pub hairpin_sequences: AHashMap<NucleotideVec, (i32, i32)>,
+    pub hairpin_sequences: FxHashMap<NucleotideVec, (i32, i32)>,
 }
 
 impl Default for EnergyTables {
@@ -222,8 +222,8 @@ impl Default for EnergyTables {
             int11_enthalpies: Box::new([[[[None; B]; B]; P]; P]),
             int21:            Box::new([[[[[None; B]; B]; B]; P]; P]),
             int21_enthalpies: Box::new([[[[[None; B]; B]; B]; P]; P]),
-            int22:            Box::new([[[[[[None; B - 1]; B - 1]; B - 1]; B - 1]; P - 1]; P - 1]),
-            int22_enthalpies: Box::new([[[[[[None; B - 1]; B - 1]; B - 1]; B - 1]; P - 1]; P - 1]),            
+            int22:            Box::new([[[[[[None; B]; B]; B]; B]; P]; P]),
+            int22_enthalpies: Box::new([[[[[[None; B]; B]; B]; B]; P]; P]),
 
             hairpin: [None; 31],
             hairpin_enthalpies: [None; 31],
@@ -235,7 +235,7 @@ impl Default for EnergyTables {
             ninio: NINIO::default(),
             misc: Misc::default(),
 
-            hairpin_sequences: AHashMap::new(),
+            hairpin_sequences: FxHashMap::default(),
         }
     }
 }
@@ -316,6 +316,7 @@ impl EnergyTables {
                 HairpinSequences,
             );
         }
+
         Ok(tables) 
     }
 
@@ -367,8 +368,12 @@ impl EnergyTables {
             temp_change).unwrap();
 
         self.misc.lxc *= temp_change;
-    }
 
+        self.hairpin_sequences.iter_mut()
+            .for_each(|(_key, (g, h))| {
+                *g = rescale_energy(Some(*g), Some(*h), temp_change).unwrap();
+            });
+    }
 }
 
 #[cfg(test)]

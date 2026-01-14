@@ -1,6 +1,6 @@
 [package]
 name = "fuzzyfold"
-version = "0.1.2"
+version = "0.3.0"
 description = "Nucleic acid secondary structure kinetics."
 documentation = "https://docs.rs/fuzzyfold"
 keywords = ["dna", "rna", "secondary-structure", "kinetics", "nearest-neighbor"]
@@ -14,12 +14,16 @@ categories.workspace = true
 autobins = false
 
 [[bin]]
+name = "ff-randseq"
+path = "src/bin/ff-randseq.rs"
+
+[[bin]]
 name = "ff-eval"
 path = "src/bin/ff-eval.rs"
 
 [[bin]]
-name = "ff-randseq"
-path = "src/bin/ff-randseq.rs"
+name = "ff-locmin"
+path = "src/bin/ff-locmin.rs"
 
 [[bin]]
 name = "ff-timecourse"

@@ -1,7 +1,5 @@
 use std::fmt;
 use nohash_hasher::IntMap;
-use nohash_hasher::IntSet;
-use crate::reaction::Move;
 
 use ff_structure::NAIDX;
 use ff_structure::DotBracket;
@@ -11,79 +9,87 @@ use ff_energy::LoopDecomposition;
 use ff_energy::EnergyModel;
 use ff_energy::Base;
 
-struct LoopCache<'a, M: EnergyModel> {
+type LoopEntry = (NearestNeighborLoop, i32);
+type MoveEnergies = Vec<(NAIDX, NAIDX, i32)>;
+
+struct LoopCache<'a, E: EnergyModel> {
     sequence: &'a [Base],
-    model: &'a M,
-    loop_list: IntMap<usize, (NearestNeighborLoop, i32)>,
-    l_indices: IntSet<usize>,
+    model: &'a E,
+    loops: Vec<LoopEntry>,
+    stale: Vec<usize>,
 }
 
-impl<'a, M: EnergyModel> LoopCache<'a, M> {
+impl<'a, E: EnergyModel> LoopCache<'a, E> {
 
-    pub fn new(sequence: &'a [Base], model: &'a M) -> Self {
+    pub fn new(sequence: &'a [Base], model: &'a E) -> Self {
         Self { 
             sequence,
             model,
-            loop_list: IntMap::default(),
-            l_indices: IntSet::default(),
+            loops: Vec::new(),
+            stale: Vec::new(),
         }
     }
 
-    pub fn insert_loop(&mut self, combo: &NearestNeighborLoop) -> usize {
-        let energy = self.model.energy_of_loop(self.sequence, combo);
-        let index = self.allocate_index();
-        self.loop_list.insert(index, (combo.to_owned(), energy));
-        index
+    #[inline]
+    pub fn get(&self, idx: usize) -> &LoopEntry {
+        self.loops
+            .get(idx)
+            .expect("Invalid LoopCache index")
     }
 
-    pub fn get_loop_by_index(&self, index: &usize) -> &(NearestNeighborLoop, i32) {
-        self.loop_list.get(index).expect("Incorrect index")
+    pub fn insert_loop(&mut self, combo: NearestNeighborLoop) -> (usize, i32) {
+        let energy = self.model.energy_of_loop(self.sequence, &combo);
+
+        if let Some(idx) = self.stale.pop() {
+            self.loops[idx] = (combo, energy);
+            (idx, energy)
+        } else {
+            let idx = self.loops.len();
+            self.loops.push((combo, energy));
+            (idx, energy)
+        }
     }
 
-    pub fn calc_pair_energy(&mut self, outer_index: usize, inner_index: usize) -> i32 {
-        let (outer, o_en) = self.loop_list.get(&outer_index).expect("Missing outer loop_list entry.");
-        let (inner, i_en) = self.loop_list.get(&inner_index).expect("Missing inner loop_list entry.");
-        let combo = &outer.join_loop(inner);
-        let combo_energy = self.model.energy_of_loop(self.sequence, combo);
+    pub fn calc_pair_energy(&self, outer_index: usize, inner_index: usize) -> i32 {
+        let (outer, o_en) = self.get(outer_index);
+        let (inner, i_en) = self.get(inner_index);
+        let combo = outer.join_loop(inner);
+        let combo_energy = self.model.energy_of_loop(self.sequence, &combo);
         combo_energy - (o_en + i_en)
     }
 
     pub fn apply_delete_move(&mut self, outer_index: usize, inner_index: usize, delta: i32) -> usize {
-        let (outer, o_en) = self.loop_list.get(&outer_index).expect("Missing outer loop_list entry.");
-        let (inner, i_en) = self.loop_list.get(&inner_index).expect("Missing inner loop_list entry.");
+        let (outer, o_en) = self.get(outer_index);
+        let (inner, i_en) = self.get(inner_index);
         let combo = outer.join_loop(inner);
         let combo_energy = (o_en + i_en) - delta;
-
         // re-use outer_index for the new loop.
-        self.loop_list.insert(outer_index, (combo, combo_energy));
-        self.loop_list.remove(&inner_index);
-        self.l_indices.insert(inner_index);
+        self.loops[outer_index] = (combo, combo_energy);
+        self.stale.push(inner_index);
         outer_index
     }
 
     pub fn apply_addition_move(&mut self, 
-        combo_index: usize, 
-        combo: NearestNeighborLoop, c_energy: i32, i: NAIDX, j: NAIDX
+        c_index: usize, 
+        combo: NearestNeighborLoop,
+        c_en: i32, 
+        i: NAIDX, j: NAIDX
     ) -> (usize, usize, i32) {
         let (outer, inner) = combo.split_loop(i, j);
 
         //NOTE: could look delta up directly by searching loop_list.
-        let outer_energy = self.model.energy_of_loop(self.sequence, &outer);
-        let inner_energy = self.model.energy_of_loop(self.sequence, &inner);
-
-        let outer_index = combo_index;
-        let inner_index = self.allocate_index();
-        self.loop_list.insert(outer_index, (outer, outer_energy));
-        self.loop_list.insert(inner_index, (inner, inner_energy));
+        let o_en = self.model.energy_of_loop(self.sequence, &outer);
+        self.loops[c_index] = (outer, o_en);
+        let (i_index, i_en) = self.insert_loop(inner);
 
         // How does the energy change if we apply the base-pair move.
-        let delta = (outer_energy + inner_energy) - c_energy;
-        (outer_index, inner_index, -delta)
+        let delta = (o_en + i_en) - c_en;
+        (c_index, i_index, -delta)
     }
 
     fn get_loop_neighbors(&self, index: usize) -> MoveEnergies {
-        let (combo, energy) = self.loop_list.get(&index).expect("where's the loop?");
-        let unpaired = combo.unpaired_indices(self.sequence.len());
+        let (combo, energy) = self.get(index);
+        let unpaired = combo.unpaired_indices();
 
         let mut neighbors = Vec::new(); 
         for (idx_i, &i) in unpaired.iter().enumerate() {
@@ -103,50 +109,42 @@ impl<'a, M: EnergyModel> LoopCache<'a, M> {
         }
         neighbors
     }
-
-    pub fn allocate_index(&mut self) -> usize {
-        if let Some(&x) = self.l_indices.iter().next() {
-            self.l_indices.remove(&x);
-            x
-        } else {
-            self.loop_list.len()
-        }
-    }
 }
 
-type MoveEnergies = Vec<(NAIDX, NAIDX, i32)>;
-type IndexedLoopNeighbors = (usize, MoveEnergies);
 
-pub struct LoopStructure<'a, M: EnergyModel> {
-    registry: LoopCache<'a, M>,
+pub struct LoopStructure<'a, E: EnergyModel> {
+    registry: LoopCache<'a, E>,
     /// From sequence index to registry index.
-    loop_lookup: IntMap<NAIDX, usize>, 
+    loop_lookup: Vec<usize>, 
     /// registry index to list of (i, j, deltaE)
     loop_neighbors: IntMap<usize, MoveEnergies>,
     /// Current pairs, i<j where i is the id.
     pair_list: IntMap<NAIDX, NAIDX>,
     /// pair id to deltaE
     pair_neighbors: IntMap<NAIDX, i32>, 
+    /// free energy of structure
+    energy: i32,
 }
 
-impl<'a, M: EnergyModel> Clone for LoopStructure<'a, M> {
+impl<'a, E: EnergyModel> Clone for LoopStructure<'a, E> {
     fn clone(&self) -> Self {
         Self {
             registry: LoopCache {
                 sequence: self.registry.sequence,
                 model: self.registry.model,
-                loop_list: self.registry.loop_list.clone(),
-                l_indices: self.registry.l_indices.clone(),
+                loops: self.registry.loops.clone(),
+                stale: self.registry.stale.clone(),
             },
             loop_lookup: self.loop_lookup.clone(),
             loop_neighbors: self.loop_neighbors.clone(),
             pair_list: self.pair_list.clone(),
             pair_neighbors: self.pair_neighbors.clone(),
+            energy: self.energy,
         }
     }
 }
 
-impl<'a, M: EnergyModel> fmt::Debug for LoopStructure<'a, M> {
+impl<'a, E: EnergyModel> fmt::Debug for LoopStructure<'a, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoopStructure")
             .field("loop_lookup", &self.loop_lookup)
@@ -157,7 +155,7 @@ impl<'a, M: EnergyModel> fmt::Debug for LoopStructure<'a, M> {
     }
 }
 
-impl<'a, M: EnergyModel> fmt::Display for LoopStructure<'a, M> {
+impl<'a, E: EnergyModel> fmt::Display for LoopStructure<'a, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Convert sequence to string
         let mut dbr = vec!['.'; self.registry.sequence.len()];
@@ -170,28 +168,21 @@ impl<'a, M: EnergyModel> fmt::Display for LoopStructure<'a, M> {
     }
 }
 
-impl<'a, M: EnergyModel> LoopStructure<'a, M> {
-    pub fn all_moves(&self) -> Vec<(Move, i32)> {
-        let mut result = Vec::new();
-
-        for (_, add_neighbors) in self.get_add_neighbors_per_loop().iter() {
-            for &(i, j, delta) in add_neighbors {
-                result.push((Move::Add { i, j }, delta));
-            }
-        }
-        for (i, j, delta) in self.get_del_neighbors() {
-            result.push((Move::Del { i, j }, delta));
-        }
-
-        result
-    }
-
+impl<'a, E: EnergyModel> LoopStructure<'a, E> {
     /// Return all add neighbors, including an index that 
     /// is necessary to access the actual loop via loop_lookup.
     pub fn get_add_neighbors_per_loop(&self) -> &IntMap<usize, MoveEnergies> {
         &self.loop_neighbors
     }
+
+    pub fn len(&self) -> usize {
+        self.pair_neighbors.len() + self.loop_neighbors.len()
+    }
  
+    pub fn is_empty(&self) -> bool {
+        self.pair_neighbors.is_empty() && self.loop_neighbors.is_empty()
+    }
+
     /// Return all remove neighbors, where all i, j are also
     /// the indices to access the outer/inner loop via loop_lookup.
     pub fn get_del_neighbors(&self) -> MoveEnergies {
@@ -203,15 +194,12 @@ impl<'a, M: EnergyModel> LoopStructure<'a, M> {
 
     /// A pair-table like structure, where each position points to 
     /// exactly one loop. 
-    pub fn loop_lookup(&self) -> &IntMap<NAIDX, usize> {
+    pub fn loop_lookup(&self) -> &Vec<usize> {
         &self.loop_lookup
     }
 
     pub fn energy(&self) -> i32 {
-        self.registry.loop_list
-            .values()
-            .map(|(_, e)| *e)
-            .sum()
+        self.energy
     }
 
     fn update_pair_neighbors(&mut self,
@@ -220,8 +208,8 @@ impl<'a, M: EnergyModel> LoopStructure<'a, M> {
     {
         let mut change = Vec::new();
         for &(i, j) in pairs {
-            let &o_index = self.loop_lookup.get(&i).expect("Missing loop_lookup entry for i.");
-            let &i_index = self.loop_lookup.get(&j).expect("Missing loop_lookup entry for j.");
+            let o_index = self.loop_lookup[i as usize];
+            let i_index = self.loop_lookup[j as usize];
             let delta = self.registry.calc_pair_energy(o_index, i_index);
             self.pair_neighbors.insert(i, delta);
             change.push((i, j, delta));
@@ -229,111 +217,102 @@ impl<'a, M: EnergyModel> LoopStructure<'a, M> {
         change
     }
   
-    pub fn apply_del_move(&mut self, i: NAIDX, j: NAIDX) -> 
-        (IndexedLoopNeighbors, MoveEnergies) {
-        debug_assert_eq!(&j,
-            self.pair_list.get(&i).expect("Missing pair_list entry."));
-        let &delta = self.pair_neighbors.get(&i).expect("Missing pair_neighbors entry.");
-        self.pair_list.remove(&i); 
-        self.pair_neighbors.remove(&i); 
+    pub fn apply_del_move(&mut self, i: NAIDX, j: NAIDX
+    ) -> (MoveEnergies, MoveEnergies) 
+    {
+        if j != self.pair_list.remove(&i).expect("Missing pair_list entry.") {
+            panic!("Inconsistent pair-list entry.");
+        }
 
-        let &o_index = self.loop_lookup.get(&i).expect("Missing loop_lookup entry for i.");
-        let &i_index = self.loop_lookup.get(&j).expect("Missing loop_lookup entry for j.");
-        let c_id = self.registry.apply_delete_move(o_index, i_index, -delta);
-        debug_assert_eq!(c_id, o_index); // by convention.
+        let o_index = self.loop_lookup[i as usize];
+        let i_index = self.loop_lookup[j as usize];
+        let delta = self.pair_neighbors.remove(&i).expect("Missing pair_neighbors entry."); 
+        self.energy += delta;
+
+        let c_index = self.registry.apply_delete_move(o_index, i_index, -delta);
+        assert_eq!(c_index, o_index); // by convention.
 
         let loop_neighbors = self.registry.get_loop_neighbors(o_index);
         self.loop_neighbors.insert(o_index, loop_neighbors.clone());
         self.loop_neighbors.remove(&i_index).expect("at least empty list.");
 
-        let (combo, _) = self.registry.get_loop_by_index(&o_index);
-        for k in &combo.inclusive_unpaired_indices(self.registry.sequence.len()) {
-            debug_assert!(self.loop_lookup[&(*k as NAIDX)] == o_index || self.loop_lookup[&(*k as NAIDX)] == i_index);
-            self.loop_lookup.insert(*k as NAIDX, o_index);
+        let (combo, _) = self.registry.get(o_index);
+        for k in &combo.inclusive_unpaired_indices() {
+            debug_assert!(self.loop_lookup[*k] == o_index || self.loop_lookup[*k] == i_index);
+            self.loop_lookup[*k] = o_index;
         }
 
         let pair_changes = self.update_pair_neighbors(&combo.pairs());
-        ((o_index, loop_neighbors), pair_changes)
+        (loop_neighbors, pair_changes)
     }
 
     pub fn apply_add_move(&mut self, i: NAIDX, j: NAIDX
-    ) -> (
-        IndexedLoopNeighbors,
-        IndexedLoopNeighbors,
-        MoveEnergies,
-    ) {
-        let &c_index = self.loop_lookup.get(&i).expect("Missing loop_lookup entry for i.");
-        debug_assert_eq!(&c_index, 
-            self.loop_lookup.get(&j).expect("Missing loop_lookup entry for j."),
-            "Missing loop_lookup entry for j."
-        );
-        let (combo, c_energy) = self.registry.get_loop_by_index(&c_index);
+    ) -> (MoveEnergies, MoveEnergies, MoveEnergies) 
+    {
+        let c_index = self.loop_lookup[i as usize];
+        debug_assert_eq!(c_index, self.loop_lookup[j as usize], "Missing loop_lookup entry for j.");
+        let (combo, c_en) = self.registry.get(c_index);
         let combo_pairs = &combo.pairs();
         // How does the energy change if we apply the base-pair move.
         let (o_id, i_id, delta) = self.registry.apply_addition_move(
-            c_index, combo.clone(), *c_energy, i, j
+            c_index, combo.to_owned(), *c_en, i, j
         );
-
+        self.energy -= delta;
 
         let new_outer_add_neighbors = self.registry.get_loop_neighbors(o_id);
         let new_inner_add_neighbors = self.registry.get_loop_neighbors(i_id);
-
         self.loop_neighbors.insert(o_id, new_outer_add_neighbors.clone());
         self.loop_neighbors.insert(i_id, new_inner_add_neighbors.clone());
         self.pair_list.insert(i, j);
         self.pair_neighbors.insert(i, delta);
 
-        let (outer, _) = self.registry.get_loop_by_index(&o_id);
-        for k in &outer.inclusive_unpaired_indices(self.registry.sequence.len()) {
-            self.loop_lookup.insert(*k as NAIDX, o_id);
+        let (outer, _) = self.registry.get(o_id);
+        for k in &outer.inclusive_unpaired_indices() {
+            self.loop_lookup[*k] = o_id;
         }
-        let (inner, _) = self.registry.get_loop_by_index(&i_id);
-        for k in &inner.inclusive_unpaired_indices(self.registry.sequence.len()) {
-            self.loop_lookup.insert(*k as NAIDX, i_id);
+        let (inner, _) = self.registry.get(i_id);
+        for k in &inner.inclusive_unpaired_indices() {
+            self.loop_lookup[*k] = i_id;
         }
 
         let mut pair_changes = self.update_pair_neighbors(combo_pairs);
         pair_changes.push((i, j, delta));
 
-        ((o_id, new_outer_add_neighbors),
-         (i_id, new_inner_add_neighbors),
-        pair_changes)
+        (new_outer_add_neighbors, new_inner_add_neighbors, pair_changes)
     }
 
 }
 
-impl<'a, T: LoopDecomposition, M: EnergyModel> TryFrom<(&'a [Base], &T, &'a M)> for LoopStructure<'a, M> {
+impl<'a, T: LoopDecomposition, E: EnergyModel> TryFrom<(&'a [Base], &T, &'a E)> for LoopStructure<'a, E> {
     type Error = String;
 
-    fn try_from((sequence, pairings, model): (&'a [Base], &T, &'a M)
+    fn try_from((sequence, pairings, model): (&'a [Base], &T, &'a E)
     ) -> Result<Self, Self::Error> {
         let mut registry = LoopCache::new(sequence, model);
+        let mut loop_lookup: Vec<usize> = vec![0; sequence.len()];
+        let mut loop_neighbors = IntMap::default();
         let mut pair_list: IntMap<NAIDX, NAIDX>  = IntMap::default();
-        let mut loop_lookup: IntMap<NAIDX, usize> = IntMap::default();
+        let mut energy = 0;
 
         // Decomposing the structure into loops and initializing
         // loop_list, pair_list, and loop_lookup. 
         pairings.for_each_loop(|l| {
-            let lli = registry.insert_loop(l);
+            let (lli, en) = registry.insert_loop(l.to_owned());
             if let Some((i, j)) = l.closing() {
                 pair_list.insert(i as NAIDX, j as NAIDX); 
             }
-            for k in &l.inclusive_unpaired_indices(sequence.len()) {
-                loop_lookup.insert(*k as NAIDX, lli);
+            for k in &l.inclusive_unpaired_indices() {
+                loop_lookup[*k] = lli;
             }
+            energy += en;
+            let neighbors = registry.get_loop_neighbors(lli);
+            loop_neighbors.insert(lli, neighbors);
         });
-
-        // Now we want to get all neighbors where pairs can be added
-        let mut loop_neighbors = IntMap::default();
-        for &nn_idx in registry.loop_list.keys() {
-            let neighbors = registry.get_loop_neighbors(nn_idx);
-            loop_neighbors.insert(nn_idx, neighbors);
-        }
 
         let mut pair_neighbors = IntMap::default();
         for (i, j) in pair_list.iter() {
-            let &o_index = loop_lookup.get(i).expect("Missing loop_lookup entry for i.");
-            let &i_index = loop_lookup.get(j).expect("Missing loop_lookup entry for j.");
+            let o_index = loop_lookup[*i as usize];
+            let i_index = loop_lookup[*j as usize];
             // How does the free energy change if the move is applied.
             let delta = registry.calc_pair_energy(o_index, i_index);
             pair_neighbors.insert(*i, delta);
@@ -345,13 +324,14 @@ impl<'a, T: LoopDecomposition, M: EnergyModel> TryFrom<(&'a [Base], &T, &'a M)> 
             loop_neighbors,
             pair_list,
             pair_neighbors,
+            energy,
         })
     }
 
 }
 
-impl<'a, M: EnergyModel> From<&LoopStructure<'a, M>> for DotBracketVec {
-    fn from(ls: &LoopStructure<'a, M>) -> Self {
+impl<'a, E: EnergyModel> From<&LoopStructure<'a, E>> for DotBracketVec {
+    fn from(ls: &LoopStructure<'a, E>) -> Self {
         // Use the same logic as your Display impl, but avoid allocating a String unnecessarily
         let mut vec = vec![DotBracket::Unpaired; ls.registry.sequence.len()];
         for (i, j) in &ls.pair_list {
@@ -361,7 +341,6 @@ impl<'a, M: EnergyModel> From<&LoopStructure<'a, M>> for DotBracketVec {
         DotBracketVec(vec)
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -373,7 +352,7 @@ mod tests {
     #[test]
     fn test_add_then_del_roundtrip() {
         let seq = NucleotideVec::from_lossy("GCCCCGGUCA");
-        let structure = PairTable::try_from("...........").unwrap();
+        let structure = PairTable::try_from("..........").unwrap();
         let model = ViennaRNA::default();
 
         let mut ls = LoopStructure::try_from((&seq[..], &structure, &model)).unwrap();
